@@ -1,3 +1,10 @@
+## [1.19.1](https://github.com/amplitude/experiment-android-client/compare/1.19.0...1.19.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* respect fetch retry policy and cancel stale calls ([#89](https://github.com/amplitude/experiment-android-client/issues/89)) ([0cb87f3](https://github.com/amplitude/experiment-android-client/commit/0cb87f3bae8c7f86a690e2d164b7c127e7107113))
+
 # [1.19.0](https://github.com/amplitude/experiment-android-client/compare/1.18.0...1.19.0) (2026-10-27)
 
 
