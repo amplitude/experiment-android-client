@@ -18,6 +18,7 @@ import com.amplitude.experiment.util.UserSessionExposureTracker
 import com.amplitude.experiment.util.backoff
 import com.amplitude.experiment.util.convertToVariant
 import com.amplitude.experiment.util.isLocalEvaluationMode
+import com.amplitude.experiment.util.jitteredBackoffDelay
 import com.amplitude.experiment.util.json
 import com.amplitude.experiment.util.merge
 import com.amplitude.experiment.util.toEvaluationContext
@@ -353,11 +354,19 @@ internal class DefaultExperimentClient internal constructor(
             stopRetries()
         }
         try {
-            val variants = doFetch(user, timeoutMillis, options).get()
+            val fetchFuture = doFetch(user, timeoutMillis, options)
+            val variants =
+                try {
+                    fetchFuture.get()
+                } catch (e: InterruptedException) {
+                    fetchFuture.cancel(true)
+                    Thread.currentThread().interrupt()
+                    throw e
+                }
             storeVariants(variants, options)
         } catch (e: Exception) {
-            if (retry && shouldRetryFetch(e)) {
-                startRetries(user, options)
+            if (retry) {
+                retryDelay(e, backoffConfig.min)?.let { delay -> startRetries(user, options, delay) }
             }
             throw e
         }
@@ -430,7 +439,9 @@ internal class DefaultExperimentClient internal constructor(
                     try {
                         AmpLogger.debug("Received fetch variants response: $response")
                         if (!response.isSuccessful) {
-                            throw FetchException(response.code, "fetch error response: $response")
+                            val exception = FetchException(response.code, "fetch error response: $response", response.header("Retry-After"))
+                            response.close()
+                            throw exception
                         }
                         val variants = parseResponse(response)
                         future.complete(variants)
@@ -470,10 +481,11 @@ internal class DefaultExperimentClient internal constructor(
     private fun startRetries(
         user: ExperimentUser,
         options: FetchOptions?,
+        initialDelay: Long,
     ) = synchronized(backoffLock) {
         backoff?.cancel()
         backoff =
-            executorService.backoff(backoffConfig) {
+            executorService.backoff(backoffConfig, initialDelay, ::retryDelay) {
                 fetchInternal(user, fetchBackoffTimeoutMillis, false, options)
             }
     }
@@ -784,11 +796,24 @@ internal class DefaultExperimentClient internal constructor(
     }
 
     private fun shouldRetryFetch(e: Exception): Boolean {
+        if (e is InterruptedException) return false
         if (e is ExecutionException && e.cause is FetchException) {
             val fetchException = e.cause as FetchException
             return fetchException.statusCode < 400 || fetchException.statusCode >= 500 || fetchException.statusCode == 429
         }
         return true
+    }
+
+    private fun retryDelay(
+        e: Exception,
+        baseDelay: Long,
+    ): Long? {
+        if (!shouldRetryFetch(e)) return null
+        val fetchException = (e as? ExecutionException)?.cause as? FetchException
+        if (fetchException?.statusCode == 429 || fetchException?.statusCode == 503) {
+            fetchException.retryAfterMillis()?.let { return it.takeIf { delay -> delay <= backoffConfig.max } }
+        }
+        return jitteredBackoffDelay(baseDelay, backoffConfig.max)
     }
 }
 
