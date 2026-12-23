@@ -1,0 +1,352 @@
+name: Experiment Android release
+on:
+  workflow_call:
+    inputs:
+      mode: { required: true, type: string }
+      revision: { required: true, type: string }
+      release_pr: { type: string }
+      prepare_run_id: { type: string }
+      receipt_run_id: { type: string }
+    outputs:
+      release_id:
+        value: ${{ jobs.result.outputs.release_id }}
+      outcome:
+        value: ${{ jobs.result.outputs.outcome }}
+      evidence:
+        value: ${{ jobs.result.outputs.evidence }}
+
+permissions: {}
+defaults:
+  run: { shell: bash }
+env:
+  SDK_PUBLISHER_API: ${{ github.workspace }}/publisher/api/v1.mjs
+  SDK_ID: '370462801'
+  MODE: ${{ inputs.mode }}
+  REVISION: ${{ inputs.revision }}
+  SOURCE_SHA: ${{ (inputs.mode == 'prepare' || inputs.mode == 'dry-run') && inputs.revision || '' }}
+  RELEASE_PR: ${{ inputs.release_pr }}
+  PREPARE_RUN_ID: ${{ inputs.prepare_run_id }}
+  RECEIPT_RUN_ID: ${{ inputs.receipt_run_id }}
+
+jobs:
+  # Experiment Android rebuilds the approved revision. Only preview and prepare calculate versions.
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: { contents: read, actions: read }
+    outputs:
+      version: ${{ steps.plan.outputs.version || steps.request.outputs.version }}
+      candidate: ${{ steps.candidate.outputs.artifact-id }}
+      source: ${{ steps.request.outputs.source || inputs.revision }}
+      signed: ${{ steps.request.outputs.signed }}
+      digest: ${{ steps.request.outputs.digest }}
+    steps:
+      - &tooling
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: amplitude/experiment-android-client
+          ref: ${{ job.workflow_sha }}
+          path: tooling
+          persist-credentials: false
+      - &publisher
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ github.sha }}
+          path: publisher
+          persist-credentials: false
+      - &node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with: { node-version: '24', package-manager-cache: false }
+      - id: request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIN: ${{ job.workflow_sha }}
+          CALLEE: ${{ job.workflow_ref }}
+          PROTECTED: ${{ github.ref_protected }}
+        run: node tooling/scripts/release.mjs request
+      - if: env.SOURCE_SHA != ''
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: amplitude/experiment-android-client
+          ref: ${{ inputs.revision }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        if: env.SOURCE_SHA != ''
+        working-directory: tooling
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          cd ../source
+          node ../tooling/scripts/plan.mjs
+      - id: candidate
+        if: steps.plan.outcome == 'success' && steps.plan.outputs.version != ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with: { name: candidate, path: candidate.json, if-no-files-found: error, retention-days: 7 }
+
+  # Only this unprivileged job executes the selected SDK checkout.
+  build:
+    needs: resolve
+    if: inputs.mode != 'recover'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: {}
+    outputs:
+      unsigned: ${{ steps.unsigned.outputs.artifact-id }}
+    steps:
+      - *tooling
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: amplitude/experiment-android-client
+          ref: ${{ inputs.revision }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4
+        with: { distribution: zulu, java-version: '17' }
+      - if: needs.resolve.outputs.candidate != ''
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with: &candidate
+          artifact-ids: ${{ needs.resolve.outputs.candidate }}
+          merge-multiple: true
+      - name: Build the candidate or the approved merge
+        working-directory: source
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$REVISION" ]]
+          if [[ -f ../candidate.json ]]; then
+            for file in CHANGELOG.md sdk/build.gradle; do
+              encoded="$(jq -er --arg f "$file" '.files[$f]' ../candidate.json)"
+              base64 -d <<< "$encoded" > "$file"
+            done
+          fi
+          # Review and re-pin changes to build settings before releasing.
+          for file in build.gradle settings.gradle gradle.properties gradlew gradle/wrapper/*; do
+            cmp "$file" "../tooling/$file"
+          done
+          # Only the version may differ from the pin. A no-release plan keeps the current version.
+          version_re='[0-9]+\.[0-9]+\.[0-9]+'
+          assignment="^    PUBLISH_VERSION = '($version_re)'$"
+          current="$(sed -En "s/$assignment/\1/p" sdk/build.gradle)"
+          [[ "$current" =~ ^$version_re$ && "$current" == "${VERSION:-$current}" ]]
+          sed -E "s/$assignment/    PUBLISH_VERSION = '$current'/" ../tooling/sdk/build.gradle | cmp - sdk/build.gradle
+          ./gradlew --no-daemon --no-build-cache -Prelease.signing.enabled=false \
+            build ktlintCheck test docs :sdk:publishAllPublicationsToSdkPublisherRepository
+          bash ../tooling/scripts/maven.sh stage
+      - id: unsigned
+        if: inputs.mode == 'publish'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with: { name: unsigned, path: unsigned, if-no-files-found: error }
+
+  prepare:
+    needs: [resolve, build]
+    if: github.run_attempt == '1' && inputs.mode == 'prepare' && needs.resolve.outputs.candidate != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: experiment-android-client-prepare
+    permissions: { contents: read, actions: read, id-token: write }
+    outputs:
+      plan: ${{ steps.save.outputs.artifact-id }}
+    steps:
+      - *tooling
+      - *publisher
+      - *node
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with: *candidate
+      - id: token
+        uses: amplitude/actions/octo-sts@a225e85fb977d92a74516d364726e42be4408907 # v0
+        with:
+          domain: octo-sts.ops.amplitude.com
+          scope: amplitude/experiment-android-client
+          identity: sdk-publisher-prepare
+      - id: open
+        env:
+          CALLEE: ${{ job.workflow_ref }}
+          SDK_TOKEN: ${{ steps.token.outputs.token }}
+          PIN: ${{ job.workflow_sha }}
+        run: node tooling/scripts/release.mjs prepare
+      - id: save
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: release-plan-370462801-${{ steps.open.outputs.pr }}
+          path: release-plan.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Mark the recorded PR ready and report its exact head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN_ID: ${{ steps.save.outputs.artifact-id }}
+          SDK_TOKEN: ${{ steps.token.outputs.token }}
+          PIN: ${{ job.workflow_sha }}
+          CALLEE: ${{ job.workflow_ref }}
+        run: node tooling/scripts/release.mjs ready
+
+  sign:
+    needs: [resolve, build]
+    if: github.run_attempt == '1' && inputs.mode == 'publish' && needs.build.outputs.unsigned != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: { contents: read }
+    environment: experiment-android-client-signing
+    outputs:
+      signed: ${{ steps.save.outputs.artifact-id }}
+      digest: ${{ steps.sign.outputs.digest }}
+    steps:
+      - *tooling
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          artifact-ids: ${{ needs.build.outputs.unsigned }}
+          path: unsigned
+          merge-multiple: true
+      - name: Validate the unsigned Maven publication before loading the key
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: bash tooling/scripts/maven.sh check
+      - id: sign
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+          FINGERPRINT: ${{ vars.EXPERIMENT_ANDROID_CLIENT_SIGNING_FINGERPRINT }}
+        run: bash tooling/scripts/maven.sh sign
+      - id: save
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with: { name: signed, path: signed, if-no-files-found: error, retention-days: 30 }
+
+  reserve:
+    needs: [resolve, sign]
+    if: github.run_attempt == '1' && inputs.mode == 'publish' && needs.sign.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: { contents: read, actions: read, id-token: write }
+    environment: experiment-android-client-github
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+      SIGNED_ID: ${{ needs.sign.outputs.signed }}
+      DIGEST: ${{ needs.sign.outputs.digest }}
+    steps:
+      - *tooling
+      - *publisher
+      - *node
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with: &signedFiles
+          artifact-ids: ${{ env.SIGNED_ID }}
+          merge-multiple: true
+          path: signed
+      - name: Check the approved merge and prepare the signing receipt
+        env:
+          PIN: ${{ job.workflow_sha }}
+          GH_TOKEN: ${{ github.token }}
+          FINGERPRINT: ${{ vars.EXPERIMENT_ANDROID_CLIENT_SIGNING_FINGERPRINT }}
+        run: node tooling/scripts/release.mjs saveReceipt
+      - id: receipt
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with: { name: release-receipt-370462801, path: release-receipt.json, if-no-files-found: error, retention-days: 30 }
+      - &token
+        id: token
+        uses: amplitude/actions/octo-sts@a225e85fb977d92a74516d364726e42be4408907 # v0
+        with:
+          domain: octo-sts.ops.amplitude.com
+          scope: amplitude/experiment-android-client
+          identity: sdk-publisher-release
+      - env:
+          RECEIPT_ID: ${{ steps.receipt.outputs.artifact-id }}
+          GH_TOKEN: ${{ github.token }}
+          SDK_TOKEN: ${{ steps.token.outputs.token }}
+        run: node tooling/scripts/release.mjs reserve
+
+  central:
+    needs: [resolve, sign, reserve]
+    if: github.run_attempt == '1' && inputs.mode == 'publish' && needs.reserve.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: { contents: read }
+    environment: experiment-android-client-central
+    outputs:
+      evidence: ${{ steps.receipt.outputs.artifact-id }}
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+      SIGNED_ID: ${{ needs.sign.outputs.signed }}
+      DIGEST: ${{ needs.sign.outputs.digest }}
+    steps:
+      - *tooling
+      - *publisher
+      - *node
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with: *signedFiles
+      - name: Stage once for manual promotion in Central Portal
+        env:
+          SONATYPE_USERNAME: ${{ secrets.SONATYPE_USERNAME }}
+          SONATYPE_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
+        run: node tooling/scripts/release.mjs upload
+      - id: receipt
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with: { name: maven-receipt, path: maven-receipt.json, if-no-files-found: error, retention-days: 30 }
+
+  # Recovery checks the reserved manifest after manual Portal promotion. Never re-upload.
+  finalize:
+    needs: resolve
+    if: github.run_attempt == '1' && inputs.mode == 'recover'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions: { contents: read, actions: read, id-token: write }
+    environment: experiment-android-client-github
+    outputs:
+      evidence: ${{ steps.proof.outputs.artifact-id }}
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+      SIGNED_ID: ${{ needs.resolve.outputs.signed }}
+      DIGEST: ${{ needs.resolve.outputs.digest }}
+    steps:
+      - *tooling
+      - *publisher
+      - *node
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: node tooling/scripts/release.mjs manifest
+      - name: Verify Central files and detached signatures
+        env:
+          TESTED_SHA: ${{ needs.resolve.outputs.source }}
+          PIN: ${{ job.workflow_sha }}
+        run: node tooling/scripts/release.mjs verify
+      - id: proof
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with: { name: verified, path: verified, if-no-files-found: error, retention-days: 30 }
+      - *token
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          SDK_TOKEN: ${{ steps.token.outputs.token }}
+        run: node tooling/scripts/release.mjs finalize
+
+  result:
+    name: Release result
+    needs: [resolve, build, prepare, central, finalize]
+    if: >-
+      !cancelled() && !failure() && needs.resolve.result == 'success' &&
+      (inputs.mode == 'recover' || needs.build.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      release_id: ${{ steps.result.outputs.release_id }}
+      outcome: ${{ steps.result.outputs.outcome }}
+      evidence: ${{ steps.result.outputs.evidence }}
+    steps:
+      - id: result
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          PREVIEW: ${{ needs.resolve.outputs.candidate }}
+          PLAN: ${{ needs.prepare.outputs.plan }}
+          STAGED: ${{ needs.central.result == 'success' && needs.central.outputs.evidence || '' }}
+          VERIFIED: ${{ needs.finalize.result == 'success' && needs.finalize.outputs.evidence || '' }}
+        run: |
+          echo "release_id=370462801/${PREPARE_RUN_ID:-$GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+          evidence=""
+          if [[ "$MODE" == publish ]]; then outcome=staged; evidence="$STAGED"
+          elif [[ "$MODE" == recover ]]; then outcome=published; evidence="$VERIFIED"
+          elif [[ -z "$VERSION" ]]; then outcome=no-release
+          elif [[ "$MODE" == prepare ]]; then outcome=prepared; evidence="$PLAN"
+          else outcome=preview; evidence="$PREVIEW"
+          fi
+          [[ "$outcome" == no-release || "$evidence" =~ ^[1-9][0-9]*$ ]] || exit 1
+          printf 'outcome=%s\nevidence=%s\n' "$outcome" "$evidence" >> "$GITHUB_OUTPUT"

@@ -57,8 +57,13 @@ mavenPublishing {
 
     configure(new AndroidSingleVariantLibrary("release", false, true))
 
-    publishToMavenCentral()
-    if (findProperty("release.signing.enabled") != "false") {
+    if (findProperty("release.signing.enabled") == "false") {
+        project.publishing.repositories.maven {
+            name = "SdkPublisher"
+            url = rootProject.layout.buildDirectory.dir("sdk-publisher")
+        }
+    } else {
+        publishToMavenCentral()
         signAllPublications()
     }
 }
