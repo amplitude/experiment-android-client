@@ -11,7 +11,7 @@ import com.amplitude.experiment.util.AmpLogger
 import java.util.Locale
 
 @Deprecated(
-    "Update your version of the amplitude analytics SDK to 2.36.0+ and for seamless " +
+    "Update your version of the amplitude analytics SDK to 2.36.0+ for seamless " +
         "integration with the amplitude analytics SDK",
 )
 class AmplitudeUserProvider(private val amplitudeClient: AmplitudeClient) : ExperimentUserProvider {

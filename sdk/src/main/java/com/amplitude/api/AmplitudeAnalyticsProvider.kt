@@ -9,7 +9,7 @@ import org.json.JSONObject
  * by the client (e.g. exposure) using an [AmplitudeClient] instance.
  */
 @Deprecated(
-    "Update your version of the amplitude analytics SDK to 2.36.0+ and for seamless " +
+    "Update your version of the amplitude analytics SDK to 2.36.0+ for seamless " +
         "integration with the amplitude analytics SDK",
 )
 class AmplitudeAnalyticsProvider(
