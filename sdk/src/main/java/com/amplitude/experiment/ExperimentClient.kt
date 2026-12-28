@@ -63,7 +63,7 @@ interface ExperimentClient {
      *
      * @param user The user to fetch variants for. If null use the user stored
      *             in the client.
-     * @param options Optional fetch options, could config to fetch subset flags.
+     * @param options Optional fetch options, can be configured to fetch a subset of flags.
      * @returns Future that resolves when the request for variants completes.
      * @see ExperimentUser
      * @see ExperimentUserProvider
@@ -126,7 +126,7 @@ interface ExperimentClient {
      *
      * This method requires that an [ExperimentAnalyticsProvider] be configured
      * when this client is initialized, either manually, or through the
-     * Amplitude Analytics SDK integration from set up using
+     * Amplitude Analytics SDK integration set up using
      * [Experiment.initializeWithAmplitudeAnalytics].
      *
      * @param key the flag/experiment key to track an exposure for.
