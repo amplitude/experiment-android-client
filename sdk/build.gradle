@@ -56,16 +56,12 @@ mavenPublishing {
     }
 
     configure(new AndroidSingleVariantLibrary("release", false, true))
+}
 
-    if (findProperty("release.signing.enabled") == "false") {
-        project.publishing.repositories.maven {
-            name = "SdkPublisher"
-            url = rootProject.layout.buildDirectory.dir("sdk-publisher")
-        }
-    } else {
-        publishToMavenCentral()
-        signAllPublications()
-    }
+// Only stage unsigned files here. The private publisher signs and uploads them.
+publishing.repositories.maven {
+    name = "SdkPublisher"
+    url = rootProject.layout.buildDirectory.dir("sdk-publisher")
 }
 
 dependencies {

@@ -130,7 +130,7 @@ jobs:
           current="$(sed -En "s/$assignment/\1/p" sdk/build.gradle)"
           [[ "$current" =~ ^$version_re$ && "$current" == "${VERSION:-$current}" ]]
           sed -E "s/$assignment/    PUBLISH_VERSION = '$current'/" ../tooling/sdk/build.gradle | cmp - sdk/build.gradle
-          ./gradlew --no-daemon --no-build-cache -Prelease.signing.enabled=false \
+          ./gradlew --no-daemon --no-build-cache \
             build ktlintCheck test docs :sdk:publishAllPublicationsToSdkPublisherRepository
           bash ../tooling/scripts/maven.sh stage
       - id: unsigned
